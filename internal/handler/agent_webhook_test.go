@@ -457,6 +457,70 @@ func TestWebhook_RejectsMissingWebhookConfig(t *testing.T) {
 	}
 }
 
+// TestWebhook_AcceptsLowercaseMode pins the mode comparison as
+// case-insensitive. Every canvas saved while the panel wrote `webhook` in
+// lowercase, and every canvas imported from RAGFlow's own editor, used to answer
+// 102 "Webhook not configured for this agent." while its DSL plainly configured
+// one — the exact-match lookup looked at the string, not at the meaning.
+func TestWebhook_AcceptsLowercaseMode(t *testing.T) {
+	for _, mode := range []string{"webhook", "WEBHOOK", "Webhook"} {
+		t.Run(mode, func(t *testing.T) {
+			cv := makeWebhookCanvas("c1", "u-1", mode, map[string]any{
+				"execution_mode": "Immediately",
+			})
+			loader := &fakeCanvasLoader{canvas: cv}
+			h := newWebhookTestAgentHandler(loader)
+			c, w := webhookCtx("POST", "/api/v1/agents/c1/webhook", `{"order_id":"A-1001"}`, "application/json")
+
+			h.Webhook(c)
+
+			// Immediately mode with no configured response body answers
+			// 200 with an empty body; an unconfigured webhook answers 200
+			// with a 102 envelope, which is what this assertion separates.
+			if w.Code != http.StatusOK || w.Body.Len() != 0 {
+				code, msg := errBody(t, w.Body.Bytes())
+				t.Fatalf("status=%d code=%d (%s), want an empty 200: mode %q was not recognized",
+					w.Code, code, msg, mode)
+			}
+		})
+	}
+}
+
+// TestWebhook_MalformedJSONIsTheCallersError: a body that is not JSON must not
+// be reported as a schema problem. The old flow swallowed the decode error,
+// handed schema validation an empty body, and answered 102 "body missing
+// required field: order_id" — pointing the operator at a panel where nothing
+// was wrong.
+func TestWebhook_MalformedJSONIsTheCallersError(t *testing.T) {
+	cv := makeWebhookCanvas("c1", "u-1", "Webhook", map[string]any{
+		"execution_mode": "Immediately",
+		"schema": map[string]any{"body": map[string]any{
+			"properties": map[string]any{"order_id": map[string]any{"type": "string"}},
+			"required":   []any{"order_id"},
+		}},
+	})
+	loader := &fakeCanvasLoader{canvas: cv}
+	h := newWebhookTestAgentHandler(loader)
+	// Truncated JSON: the field is there, the document is not valid.
+	c, w := webhookCtx("POST", "/api/v1/agents/c1/webhook", `{"order_id": `, "application/json")
+
+	h.Webhook(c)
+
+	code, msg := errBody(t, w.Body.Bytes())
+	if code != int(common.CodeBadRequest) {
+		t.Fatalf("code = %d (%s), want %d", code, msg, common.CodeBadRequest)
+	}
+	if !strings.Contains(msg, "not valid JSON") {
+		t.Fatalf("message = %q, want it to name the JSON problem", msg)
+	}
+	if strings.Contains(msg, "missing required field") {
+		t.Fatalf("message = %q, want the decode error — not a schema verdict", msg)
+	}
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("HTTP status = %d, want %d", w.Code, http.StatusBadRequest)
+	}
+}
+
 // ---------- Phase 5: method gate ----------
 
 // TestWebhook_RejectsDisallowedMethod covers the methods list gate.
