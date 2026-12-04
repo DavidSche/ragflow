@@ -218,8 +218,10 @@ func (h *AgentHandler) Webhook(c *gin.Context) {
 	//     depend on FileService.upload_info which is not yet ported).
 	//   - ErrWebhookContentTypeMismatch → HTTP 102 (content-type
 	//     whitelist, mirrors python agent_api.py:1839).
-	// Both are surfaced as typed errors so the dispatch envelope is
-	// unambiguous — neither path falls through into schema validation.
+	//   - ErrWebhookInvalidJSON → HTTP 400 (the payload is not JSON; no
+	//     schema edit can fix it, so it must not answer as a data error).
+	// All three are typed so the dispatch envelope is unambiguous —
+	// none of them falls through into schema validation.
 	contentType, _ := webhookCfg["content_types"].(string)
 	parsed, parseErr := parseWebhookRequest(contentType, c)
 	if parseErr != nil {
@@ -229,6 +231,12 @@ func (h *AgentHandler) Webhook(c *gin.Context) {
 			// supported. Body is short so operators see exactly what
 			// is missing.
 			common.Respond(c, http.StatusNotImplemented, common.CodeNotImplemented, nil, parseErr.Error())
+			return
+		case errors.Is(parseErr, ErrWebhookInvalidJSON):
+			// 400, not 102. The request is malformed, and no amount of schema
+			// editing makes a broken JSON document valid — answering 102 here
+			// sent operators to the schema panel for a decoding error.
+			common.Respond(c, http.StatusBadRequest, common.CodeBadRequest, nil, parseErr.Error())
 			return
 		case errors.Is(parseErr, ErrWebhookContentTypeMismatch):
 			common.RespondError(c, common.CodeDataError, parseErr.Error())
@@ -362,7 +370,14 @@ func findWebhookBegin(dsl map[string]any) map[string]any {
 		if params == nil {
 			continue
 		}
-		if mode, _ := params["mode"].(string); mode == "Webhook" {
+		// Case-insensitive on purpose. The panel now writes "Webhook" (RAGFlow's
+		// spelling), but canvases saved while this panel wrote lowercase
+		// `webhook`, and every canvas imported from RAGFlow's own editor, carry
+		// whatever casing that editor used. An exact comparison made those
+		// canvases answer 102 "Webhook not configured" while their DSL looked
+		// correct — the same request works in Python, where the lookup is
+		// `mode.lower() == "webhook"` (doc/370 root cause B1).
+		if mode, _ := params["mode"].(string); strings.EqualFold(mode, "Webhook") {
 			return params
 		}
 	}
@@ -432,6 +447,16 @@ func parseWebhookRequest(configuredContentType string, c *gin.Context) (map[stri
 		return nil, ErrWebhookMultipartNotSupported
 	}
 
+	// The whitelist is a header-only verdict, so it is settled before the body is
+	// read: it must not depend on whether the bytes happen to parse. It used to
+	// run after the parse, which meant a text/plain body sent to a JSON-only
+	// webhook was reported as "request body is not valid JSON" — blaming the
+	// caller's bytes for the operator's content-type configuration.
+	if configuredContentType != "" && configuredContentType != ctype {
+		return nil, fmt.Errorf("%w: expect %q, got %q",
+			ErrWebhookContentTypeMismatch, configuredContentType, ctype)
+	}
+
 	body := map[string]any{}
 
 	switch ctype {
@@ -452,24 +477,15 @@ func parseWebhookRequest(configuredContentType string, c *gin.Context) (map[stri
 			return nil, fmt.Errorf("read webhook body: %w", err)
 		}
 		if len(raw) > 0 {
-			_ = json.Unmarshal(raw, &body)
+			// The error is propagated, not swallowed. A malformed payload used to
+			// fall through with an empty body map, so the next thing the operator
+			// saw was "body missing required field: order_id" — a message that
+			// points at the schema panel for what is actually a JSON typo in the
+			// caller's request (doc/370 root cause D1).
+			if err := json.Unmarshal(raw, &body); err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrWebhookInvalidJSON, err)
+			}
 		}
-	}
-
-	// content_type whitelist. Empty configuredContentType → no check
-	// (matches python: agent_api.py:1839 only raises when the
-	// webhook_cfg actually sets content_types).
-	//
-	// The python reference has a `if ctype and ...` short-circuit that
-	// lets a request with NO Content-Type header through even when the
-	// webhook config requires one. That is a whitelist bypass — the
-	// configured type is irrelevant if a caller can simply omit the
-	// header. The Go port tightens the contract: when the operator
-	// configured content_types, the request MUST carry a matching
-	// Content-Type. Missing header → ErrWebhookContentTypeMismatch.
-	if configuredContentType != "" && configuredContentType != ctype {
-		return nil, fmt.Errorf("%w: expect %q, got %q",
-			ErrWebhookContentTypeMismatch, configuredContentType, ctype)
 	}
 
 	return map[string]any{
@@ -486,6 +502,12 @@ func parseWebhookRequest(configuredContentType string, c *gin.Context) (map[stri
 // upload path (FileService.upload_info → canvas.get_files_async) is
 // not ported yet.
 var ErrWebhookMultipartNotSupported = errors.New("multipart/form-data uploads are not supported in this port")
+
+// ErrWebhookInvalidJSON is returned by parseWebhookRequest when the request
+// body is not valid JSON. It has its own sentinel so the handler can answer 400
+// instead of 102: the payload is the caller's mistake, not a configuration the
+// operator can repair in the schema panel.
+var ErrWebhookInvalidJSON = errors.New("request body is not valid JSON")
 
 // ErrWebhookContentTypeMismatch is returned by parseWebhookRequest when
 // the configured content_types whitelist disagrees with the request's
