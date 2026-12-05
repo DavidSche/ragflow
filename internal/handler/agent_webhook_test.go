@@ -350,7 +350,7 @@ func TestWebhookHeaderSchemaAcceptsMixedCase(t *testing.T) {
 			})
 			loader := &fakeCanvasLoader{canvas: cv}
 			h := newWebhookTestAgentHandler(loader)
-			h.webhookTraceAppender = func(context.Context, string, time.Time, canvas.RunEvent) {}
+			h.webhookTraceAppender = func(context.Context, string, time.Time, bool, canvas.RunEvent) {}
 			c, w := webhookCtx("POST", path, `{}`, "application/json")
 			c.Request.Header.Set("X-Request-ID", "request-123")
 			h.Webhook(c)
@@ -857,7 +857,7 @@ func TestWebhook_DefaultModePropagatesTerminalEvents(t *testing.T) {
 			})
 			h := newWebhookTestAgentHandler(&fakeCanvasLoader{canvas: cv, events: []canvas.RunEvent{tt.event}})
 			var trace []canvas.RunEvent
-			h.webhookTraceAppender = func(_ context.Context, _ string, _ time.Time, ev canvas.RunEvent) {
+			h.webhookTraceAppender = func(_ context.Context, _ string, _ time.Time, _ bool, ev canvas.RunEvent) {
 				trace = append(trace, ev)
 			}
 			c, w := webhookCtx("POST", "/api/v1/agents/c1/webhook/test", `{}`, "application/json")
@@ -906,7 +906,7 @@ func TestWebhook_DefaultModeRedactsStartError(t *testing.T) {
 	startErr := errors.Join(errors.New("dial mysql password=secret"), service.ErrAgentStorageError)
 	h := newWebhookTestAgentHandler(&fakeCanvasLoader{canvas: cv, runErr: startErr})
 	var trace []canvas.RunEvent
-	h.webhookTraceAppender = func(_ context.Context, _ string, _ time.Time, ev canvas.RunEvent) {
+	h.webhookTraceAppender = func(_ context.Context, _ string, _ time.Time, _ bool, ev canvas.RunEvent) {
 		trace = append(trace, ev)
 	}
 	c, w := webhookCtx("POST", "/api/v1/agents/c1/webhook/test", `{}`, "application/json")
@@ -962,7 +962,7 @@ func TestRunWebhookDetachedAppendsFinishedTrace(t *testing.T) {
 			cv := makeWebhookCanvas("c1", "u-1", "Webhook", nil)
 			h := newWebhookTestAgentHandler(&fakeCanvasLoader{canvas: cv, events: tt.events, runErr: tt.runErr})
 			var trace []canvas.RunEvent
-			h.webhookTraceAppender = func(_ context.Context, _ string, _ time.Time, ev canvas.RunEvent) {
+			h.webhookTraceAppender = func(_ context.Context, _ string, _ time.Time, _ bool, ev canvas.RunEvent) {
 				trace = append(trace, ev)
 			}
 
@@ -994,7 +994,7 @@ func TestRunWebhookDetachedRecordsTimeoutTrace(t *testing.T) {
 			tt.loader.canvas = cv
 			h := newWebhookTestAgentHandler(tt.loader)
 			var trace []canvas.RunEvent
-			h.webhookTraceAppender = func(ctx context.Context, _ string, _ time.Time, ev canvas.RunEvent) {
+			h.webhookTraceAppender = func(ctx context.Context, _ string, _ time.Time, _ bool, ev canvas.RunEvent) {
 				if err := ctx.Err(); err != nil {
 					t.Errorf("trace context error = %v, want nil", err)
 				}
@@ -1021,7 +1021,7 @@ func TestRunWebhookSyncRecordsCancelledTrace(t *testing.T) {
 	cv := makeWebhookCanvas("c1", "u-1", "Webhook", nil)
 	h := newWebhookTestAgentHandler(&fakeCanvasLoader{canvas: cv, waitForCancellation: true})
 	var trace []canvas.RunEvent
-	h.webhookTraceAppender = func(ctx context.Context, _ string, _ time.Time, ev canvas.RunEvent) {
+	h.webhookTraceAppender = func(ctx context.Context, _ string, _ time.Time, _ bool, ev canvas.RunEvent) {
 		if err := ctx.Err(); err != nil {
 			t.Errorf("trace context error = %v, want nil", err)
 		}
@@ -1075,7 +1075,7 @@ func TestWebhookBufferedTerminalEventAfterCancellationUsesCleanupContext(t *test
 			}
 			h := newWebhookTestAgentHandler(loader)
 			var trace []canvas.RunEvent
-			h.webhookTraceAppender = func(ctx context.Context, _ string, _ time.Time, ev canvas.RunEvent) {
+			h.webhookTraceAppender = func(ctx context.Context, _ string, _ time.Time, _ bool, ev canvas.RunEvent) {
 				if err := ctx.Err(); err != nil {
 					t.Errorf("trace context error = %v, want nil", err)
 				}
@@ -1308,12 +1308,12 @@ func TestParseWebhookRequestAtBodyLimit(t *testing.T) {
 // returns the documented envelope for multipart and content-type
 // mismatch cases.
 
-// TestWebhook_MultipartReturns501 pins the contract that
-// multipart/form-data uploads are refused with HTTP 501 BEFORE the
-// schema-extraction phase runs. Before the fix, the handler silently
-// stuffed __multipart_unsupported__ into body and continued; operators
-// saw a confusing schema-validation error instead of the documented
-// "not implemented" envelope.
+// TestWebhook_MultipartReturns501 pins the contract that a multipart body
+// carrying a FILE part is refused with HTTP 501 BEFORE the schema-extraction
+// phase runs. The refusal is per part, not per content type: text parts are
+// ordinary body fields now (see agent_webhook_payload_test.go), because the
+// missing capability is the file upload path (FileService.upload_info →
+// canvas.get_files_async), not multipart itself.
 func TestWebhook_MultipartReturns501(t *testing.T) {
 	cv := makeWebhookCanvas("c1", "u-1", "Webhook", map[string]any{
 		"execution_mode": "Immediately",
@@ -1321,7 +1321,7 @@ func TestWebhook_MultipartReturns501(t *testing.T) {
 	})
 	h := newWebhookTestAgentHandler(&fakeCanvasLoader{canvas: cv})
 	c, w := webhookCtx("POST", "/api/v1/agents/c1/webhook",
-		"--boundary\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n--boundary--\r\n",
+		"--boundary\r\nContent-Disposition: form-data; name=\"k\"; filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\nv\r\n--boundary--\r\n",
 		"multipart/form-data; boundary=boundary")
 
 	h.Webhook(c)

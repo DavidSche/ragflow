@@ -93,7 +93,7 @@ func TestWebhookRequestSectionReachesDownstreamMessage(t *testing.T) {
 		"upstream": []string{"begin"},
 	}
 	h := newWebhookTestAgentHandler(&webhookWorkflowLoader{&fakeCanvasLoader{canvas: cv}})
-	h.webhookTraceAppender = func(context.Context, string, time.Time, canvas.RunEvent) {}
+	h.webhookTraceAppender = func(context.Context, string, time.Time, bool, canvas.RunEvent) {}
 	c, w := webhookCtx("POST", "/api/v1/agents/c1/webhook/test", `{"order_id":"A-1001","amount":12.5}`, "application/json")
 
 	h.Webhook(c)
@@ -129,7 +129,7 @@ func TestWebhookHeaderReachesDownstreamMessage(t *testing.T) {
 				"upstream": []string{"begin"},
 			}
 			h := newWebhookTestAgentHandler(&webhookWorkflowLoader{&fakeCanvasLoader{canvas: cv}})
-			h.webhookTraceAppender = func(context.Context, string, time.Time, canvas.RunEvent) {}
+			h.webhookTraceAppender = func(context.Context, string, time.Time, bool, canvas.RunEvent) {}
 			c, w := webhookCtx("POST", "/api/v1/agents/c1/webhook/test", `{}`, "application/json")
 			c.Request.Header.Set(field, "request-123")
 			h.Webhook(c)
