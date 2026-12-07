@@ -201,7 +201,17 @@ func (h *AgentHandler) Webhook(c *gin.Context) {
 	// interactive agents, and must not be triggered by an external webhook.
 	// Mirrors Python agent_api.py:1786, which returns
 	// "Dataflow can not be triggered by webhook." for the same case.
-	if cv.CanvasCategory == "dataflow_canvas" {
+	//
+	// The decision reads the component set, not the category column alone.
+	// canvas_category is caller supplied (POST /agents takes it from the request
+	// body and DSL imports carry whatever the file said), so a pipeline canvas
+	// saved without the label passed this column-only guard and died later at
+	// template time — the same wrong answer the platform side answered from its
+	// own guard until it switched to agentIsDataPipeline (doc/395). The two
+	// guards now share one shape: label OR ingestion component. The normalizer
+	// runs first so borrowed component names (obj without component_name) are
+	// resolved the same way the run path resolves them.
+	if canvasIsIngestionPipeline(cv) {
 		common.RespondError(c, common.CodeDataError, "Dataflow can not be triggered by webhook.")
 		return
 	}
@@ -397,6 +407,44 @@ func (h *AgentHandler) webhookCredentialManager() agentWebhookCredentialManager 
 		return h.webhookCredentials
 	}
 	return service.NewAgentWebhookCredentialService(dao.DB)
+}
+
+// canvasIsIngestionPipeline decides from the label OR the component set,
+// mirroring service.IsIngestionCanvas ("categories are caller supplied") and
+// the platform-side agentIsDataPipeline. A File node alone is conclusive: no
+// conversational canvas reads a document as its input.
+func canvasIsIngestionPipeline(cv *entity.UserCanvas) bool {
+	if cv == nil {
+		return false
+	}
+	if cv.CanvasCategory == "dataflow_canvas" {
+		return true
+	}
+	dsl := map[string]any{}
+	for k, v := range cv.DSL {
+		dsl[k] = v
+	}
+	components, _ := dslpkg.NormalizeForCanvas(dsl)["components"].(map[string]any)
+	for _, raw := range components {
+		entry, _ := raw.(map[string]any)
+		if entry == nil {
+			continue
+		}
+		name, _ := entry["name"].(string)
+		if obj, ok := entry["obj"].(map[string]any); ok {
+			if nested, _ := obj["component_name"].(string); nested != "" {
+				name = nested
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "file", "parser", "extractor", "compiler", "tokenizer",
+			"generalchunker", "tokenchunker", "titlechunker", "manualchunker",
+			"onechunker", "pagechunker", "qachunker", "tablechunker",
+			"grouptitlechunker", "hierarchytitlechunker":
+			return true
+		}
+	}
+	return false
 }
 
 // findWebhookBegin scans the DSL components map for a Begin component

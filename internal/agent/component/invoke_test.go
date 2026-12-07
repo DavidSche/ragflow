@@ -890,3 +890,38 @@ func TestCloneInvokeParamsDetaches(t *testing.T) {
 		t.Fatalf("unexpected values in=%v out=%v", in, out)
 	}
 }
+
+// TestInvokeIgnoresUpstreamHeaders pins the other half of the Begin collision
+// fixed alongside the body bug: Begin republishes the incoming webhook's headers
+// as a node output, so `inputs["headers"]` is caller-controlled. Invoke must
+// configure headers from its own params only — otherwise a webhook caller picks
+// the outbound request's Host/Authorization by adding a header to the webhook
+// call.
+func TestInvokeIgnoresUpstreamHeaders(t *testing.T) {
+	setupAllowAnyHost(t, true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("X-Injected"); got != "" {
+			t.Errorf("X-Injected leaked from upstream inputs: %q", got)
+		}
+		if got := r.Header.Get("X-Configured"); got != "yes" {
+			t.Errorf("X-Configured = %q, want yes", got)
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	c, err := NewInvokeComponent(map[string]any{
+		"method":  "GET",
+		"url":     srv.URL,
+		"headers": `{"X-Configured":"yes"}`,
+	})
+	if err != nil {
+		t.Fatalf("NewInvokeComponent: %v", err)
+	}
+	if _, err := c.Invoke(t.Context(), nil, map[string]any{
+		"headers": map[string]any{"X-Injected": "boom"},
+	}); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+}

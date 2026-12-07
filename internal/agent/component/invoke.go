@@ -207,7 +207,22 @@ func (i *InvokeComponent) Invoke(ctx context.Context, db *gorm.DB, inputs map[st
 	}
 
 	// Form variables supply request fields unless an explicit body is configured.
-	if _, explicit := inputs["body"]; !explicit {
+	//
+	// "Explicit" means a non-blank body STRING: either the node's own param or a
+	// string that arrived as an input. Mere key presence is not enough — that is
+	// what broke the 151 workorder canvas. Begin publishes its webhook sections
+	// (query / headers / body) as node outputs, eino hands a node its upstream
+	// outputs as its inputs, so `inputs["body"]` was the *request payload map*:
+	// present, but not a string. The presence check skipped the variables
+	// entirely, Invoke sent an empty body, and the mock recorded `{}` for every
+	// shape tested (literal value, sys.query, begin@body.*, and
+	// begin@webhook_payload.body.*) — measured 2026-12-07 on 151 and reproduced
+	// by TestWebhookBodyReachesInvokeVariables.
+	bodyText, _ := inputs["body"].(string)
+	if text, ok := i.params["body"].(string); ok && strings.TrimSpace(text) != "" {
+		bodyText = text
+	}
+	if strings.TrimSpace(bodyText) == "" {
 		fields := map[string]any{}
 		variables, _ := inputs["variables"].([]any)
 		for _, raw := range variables {
@@ -259,14 +274,14 @@ func (i *InvokeComponent) Invoke(ctx context.Context, db *gorm.DB, inputs map[st
 				if err != nil {
 					return nil, fmt.Errorf("Invoke: encode variables: %w", err)
 				}
-				inputs["body"] = string(encoded)
+				bodyText = string(encoded)
 			}
 		}
 	}
 
 	var body io.Reader
-	if s, ok := inputs["body"].(string); ok != false && s != "" {
-		body = bytes.NewReader([]byte(s))
+	if strings.TrimSpace(bodyText) != "" {
+		body = bytes.NewReader([]byte(bodyText))
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
@@ -277,7 +292,11 @@ func (i *InvokeComponent) Invoke(ctx context.Context, db *gorm.DB, inputs map[st
 		req.Header.Set("Content-Type", contentType)
 	}
 	req.Header.Set("User-Agent", defaultInvokeUserAgent)
-	headers, err := invokeHeaders(inputs["headers"])
+	// Headers are node configuration, never upstream state. Begin publishes the
+	// incoming webhook's headers under the same key, and honouring those would let
+	// a caller choose the outbound request's Host/Authorization by typing them
+	// into the webhook call (the same name collision as the body bug above).
+	headers, err := invokeHeaders(i.params["headers"])
 	if err != nil {
 		return nil, err
 	}

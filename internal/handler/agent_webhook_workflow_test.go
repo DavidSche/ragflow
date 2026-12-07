@@ -17,6 +17,10 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -66,7 +70,6 @@ func (f *webhookWorkflowLoader) RunAgentWithWebhook(ctx context.Context, _ strin
 	close(events)
 	return events, nil
 }
-
 
 // TestWebhookRequestSectionReachesDownstreamMessage covers Begin's `request`
 // output. `begin@request.*` is the whole parsed request — including fields the
@@ -144,5 +147,200 @@ func TestWebhookHeaderReachesDownstreamMessage(t *testing.T) {
 				t.Fatalf("downstream response = %s, want original header value", w.Body.String())
 			}
 		})
+	}
+}
+
+// TestWebhookBodyReachesDownstreamMessage covers the `begin@body.*` path the
+// 151 lab canvas renders ({begin@body.device_id} in the Invoke). request.* and
+// headers.* have their own tests; body is the one the workorder scenario
+// actually types into the template, so it gets pinned at the same layer too.
+func TestWebhookBodyReachesDownstreamMessage(t *testing.T) {
+	cv := makeWebhookCanvas("c1", "u-1", "Webhook", map[string]any{
+		"execution_mode": "Streaming",
+		"schema": map[string]any{"body": map[string]any{
+			"properties": map[string]any{
+				"device_id":  map[string]any{"type": "string"},
+				"alert_code": map[string]any{"type": "string"},
+			},
+			"required": []any{"device_id"},
+		}},
+	})
+	components := cv.DSL["components"].(map[string]any)
+	components["begin"].(map[string]any)["downstream"] = []string{"message"}
+	components["message"] = map[string]any{
+		"obj": map[string]any{"component_name": "Message", "params": map[string]any{
+			"content": "{{begin@body.device_id}}/{{begin@body.alert_code}}",
+		}},
+		"upstream": []string{"begin"},
+	}
+	h := newWebhookTestAgentHandler(&webhookWorkflowLoader{&fakeCanvasLoader{canvas: cv}})
+	h.webhookTraceAppender = func(context.Context, string, time.Time, bool, canvas.RunEvent) {}
+	c, w := webhookCtx("POST", "/api/v1/agents/c1/webhook/test", `{"device_id":"CNC-07","alert_code":"E-1042"}`, "application/json")
+
+	h.Webhook(c)
+
+	var result struct {
+		Message string `json:"message"`
+		Success bool   `json:"success"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode response: %v; body=%s", err, w.Body.String())
+	}
+	if !result.Success || result.Message != "CNC-07/E-1042" {
+		t.Fatalf("downstream response = %s, want the body fields", w.Body.String())
+	}
+}
+
+// TestWebhookQueryReachesDownstreamMessage covers `begin@query.*`: the third
+// sibling section of the same Begin output map. Same code path in Begin, but
+// the three sections are what the editor exposes one by one — pinning one and
+// calling the others covered is how the 500 above stayed invisible.
+func TestWebhookQueryReachesDownstreamMessage(t *testing.T) {
+	cv := makeWebhookCanvas("c1", "u-1", "Webhook", map[string]any{
+		"execution_mode": "Streaming",
+		"schema": map[string]any{"query": map[string]any{
+			"properties": map[string]any{"source": map[string]any{"type": "string"}},
+			"required":   []any{"source"},
+		}},
+	})
+	components := cv.DSL["components"].(map[string]any)
+	components["begin"].(map[string]any)["downstream"] = []string{"message"}
+	components["message"] = map[string]any{
+		"obj": map[string]any{"component_name": "Message", "params": map[string]any{
+			"content": "from {{begin@query.source}}",
+		}},
+		"upstream": []string{"begin"},
+	}
+	h := newWebhookTestAgentHandler(&webhookWorkflowLoader{&fakeCanvasLoader{canvas: cv}})
+	h.webhookTraceAppender = func(context.Context, string, time.Time, bool, canvas.RunEvent) {}
+	c, w := webhookCtx("POST", "/api/v1/agents/c1/webhook/test", `{}`, "application/json")
+	c.Request.URL.RawQuery = "source=erp"
+
+	h.Webhook(c)
+
+	var result struct {
+		Message string `json:"message"`
+		Success bool   `json:"success"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode response: %v; body=%s", err, w.Body.String())
+	}
+	if !result.Success || result.Message != "from erp" {
+		t.Fatalf("downstream response = %s, want the query field", w.Body.String())
+	}
+}
+
+// TestWebhookUnknownTemplateFieldIsAnErrorNotSilence pins the failure shape the
+// negative direction needs: a template referencing a field the payload does not
+// carry must fail the call with a named variable, not render as empty string.
+// "Rendered successfully but nothing is there" is the disguise the 500 above
+// wore for weeks — a canvas that only asserts 200 would call that pass.
+func TestWebhookUnknownTemplateFieldIsAnErrorNotSilence(t *testing.T) {
+	cv := makeWebhookCanvas("c1", "u-1", "Webhook", map[string]any{
+		"execution_mode": "Streaming",
+		"schema": map[string]any{"body": map[string]any{
+			"properties": map[string]any{"device_id": map[string]any{"type": "string"}},
+			"required":   []any{"device_id"},
+		}},
+	})
+	components := cv.DSL["components"].(map[string]any)
+	components["begin"].(map[string]any)["downstream"] = []string{"message"}
+	components["message"] = map[string]any{
+		"obj": map[string]any{"component_name": "Message", "params": map[string]any{
+			// alert_code is not in the schema, so no output carries it.
+			"content": "code={{begin@body.alert_code}}",
+		}},
+		"upstream": []string{"begin"},
+	}
+	h := newWebhookTestAgentHandler(&webhookWorkflowLoader{&fakeCanvasLoader{canvas: cv}})
+	h.webhookTraceAppender = func(context.Context, string, time.Time, bool, canvas.RunEvent) {}
+	c, w := webhookCtx("POST", "/api/v1/agents/c1/webhook/test", `{"device_id":"CNC-07"}`, "application/json")
+
+	h.Webhook(c)
+
+	var result struct {
+		Message string `json:"message"`
+		Success bool   `json:"success"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode response: %v; body=%s", err, w.Body.String())
+	}
+	if result.Success {
+		t.Fatalf("missing field must fail the call, got message=%q", result.Message)
+	}
+	if strings.Contains(result.Message, "code=") {
+		t.Fatalf("the template must not render: message=%q", result.Message)
+	}
+}
+
+// TestWebhookBodyReachesInvokeVariables is the 151 lab canvas in miniature:
+// Begin(Webhook) → Invoke, with the Invoke's `variables` rows bound by
+// `ref: begin@body.*` rather than a literal. The lab only ever asserted
+// "a workorder row appeared", so a canvas that sends an empty body passed;
+// measured 2026-12-07 on 151 the mock recorded `{}` for all four shapes
+// (literal, sys.query, begin@body.*, begin@webhook_payload.body.*).
+// This test pins the shape the lab actually uses, so the answer comes from
+// the engine's own code instead of another round trip.
+func TestWebhookBodyReachesInvokeVariables(t *testing.T) {
+	var gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		gotBody = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"accepted":true,"workorder_id":"WO-0001"}`))
+	}))
+	defer srv.Close()
+	// Invoke's SSRF guard refuses loopback unless ALLOW_ANY_HOST is on; the
+	// existing component tests use the same switch.
+	t.Setenv("ALLOW_ANY_HOST", "true")
+
+	cv := makeWebhookCanvas("c1", "u-1", "Webhook", map[string]any{
+		"execution_mode": "Streaming",
+		"schema": map[string]any{"body": map[string]any{
+			"properties": map[string]any{
+				"device_id":  map[string]any{"type": "string"},
+				"alert_code": map[string]any{"type": "string"},
+			},
+		}},
+	})
+	components := cv.DSL["components"].(map[string]any)
+	components["begin"].(map[string]any)["downstream"] = []string{"workorder"}
+	components["workorder"] = map[string]any{
+		"obj": map[string]any{"component_name": "Invoke", "params": map[string]any{
+			"url":     srv.URL,
+			"method":  "POST",
+			"timeout": 10,
+			"variables": []any{
+				map[string]any{"key": "device_id", "type": "string", "value": "",
+					"ref": "begin@body.device_id"},
+				map[string]any{"key": "alert_code", "type": "string", "value": "",
+					"ref": "begin@body.alert_code"},
+			},
+		}},
+		"upstream":   []string{"begin"},
+		"downstream": []string{"message"},
+	}
+	components["message"] = map[string]any{
+		"obj": map[string]any{"component_name": "Message", "params": map[string]any{
+			"content": "{{workorder@result}}",
+		}},
+		"upstream": []string{"workorder"},
+	}
+	h := newWebhookTestAgentHandler(&webhookWorkflowLoader{&fakeCanvasLoader{canvas: cv}})
+	h.webhookTraceAppender = func(context.Context, string, time.Time, bool, canvas.RunEvent) {}
+	c, w := webhookCtx("POST", "/api/v1/agents/c1/webhook/test",
+		`{"device_id":"CNC-07","alert_code":"E-1042"}`, "application/json")
+
+	h.Webhook(c)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("webhook status = %d; body=%s", w.Code, w.Body.String())
+	}
+	var sent map[string]any
+	if err := json.Unmarshal([]byte(gotBody), &sent); err != nil {
+		t.Fatalf("Invoke sent %q, want JSON: %v", gotBody, err)
+	}
+	if sent["device_id"] != "CNC-07" || sent["alert_code"] != "E-1042" {
+		t.Fatalf("Invoke sent %q, want the request body fields", gotBody)
 	}
 }
